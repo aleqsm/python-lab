@@ -1,149 +1,121 @@
-from collections import Counter
+﻿from collections import Counter
 import json
+from pathlib import Path
 import re
-import requests
+from urllib.parse import urljoin
+
 from bs4 import BeautifulSoup
+import requests
 
 
-URL = "https://afisha.relax.by/conserts/minsk/"
+URL = "https://books.toscrape.com/"
 HEADERS = {"User-Agent": "Mozilla/5.0"}
-OUT_FILE = "concerts_result.json"
+BASE_DIR = Path(__file__).resolve().parent
+OUT_FILE = BASE_DIR / "books_result.json"
+TIMEOUT = (5, 10)
+
+RATING_MAP = {
+    "One": 1,
+    "Two": 2,
+    "Three": 3,
+    "Four": 4,
+    "Five": 5,
+}
 
 
-def fetch_html(url):
-    resp = requests.get(url, headers=HEADERS, timeout=15)
+def fetch_html(url: str) -> str:
+    resp = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
     resp.raise_for_status()
     return resp.text
 
 
-def parse_price(text):
+def parse_price(text: str):
     if not text:
         return None
-    nums = re.findall(r"\d+(?:[.,]\d+)?", text.replace(" ", ""))
-    if not nums:
-        return None
-    vals = [float(x.replace(",", ".")) for x in nums]
-    return min(vals)
+    m = re.search(r"\d+(?:\.\d+)?", text)
+    return float(m.group(0)) if m else None
 
 
-def parse_detail(url, cache):
-    if not url:
-        return "", ""
-    if url in cache:
-        return cache[url]
-
-    html = fetch_html(url)
+def parse_books(html: str):
     soup = BeautifulSoup(html, "html.parser")
-    price_raw = ""
-    age = ""
+    books = []
 
-    for li in soup.select("li"):
-        name_el = li.select_one(".b-afisha_cinema_description_table_name")
-        desc_el = li.select_one(".b-afisha_cinema_description_table_desc")
-        if not name_el or not desc_el:
+    for card in soup.select("article.product_pod"):
+        title_el = card.select_one("h3 a")
+        price_el = card.select_one(".price_color")
+        stock_el = card.select_one(".instock.availability")
+        rating_el = card.select_one("p.star-rating")
+
+        title = title_el.get("title", "").strip() if title_el else ""
+        if not title:
             continue
-        label = name_el.get_text(" ", strip=True)
-        value = desc_el.get_text(" ", strip=True)
-        if "Стоимость" in label:
-            price_raw = value
-        elif "Возраст" in label:
-            age = value
 
-    cache[url] = (price_raw, age)
-    return price_raw, age
+        href = title_el.get("href", "") if title_el else ""
+        link = urljoin(URL, href) if href else ""
+        price_raw = price_el.get_text(strip=True) if price_el else ""
+        price = parse_price(price_raw)
+        stock = " ".join(stock_el.get_text(" ", strip=True).split()) if stock_el else ""
 
+        rating = None
+        if rating_el:
+            for cls in rating_el.get("class", []):
+                if cls in RATING_MAP:
+                    rating = RATING_MAP[cls]
+                    break
 
-def parse_events(html):
-    soup = BeautifulSoup(html, "html.parser")
-    day_blocks = soup.select(".schedule__list.schedule-place-card")
-    events = []
-    cache = {}
+        books.append({
+            "title": title,
+            "price_raw": price_raw,
+            "price": price,
+            "rating": rating,
+            "availability": stock,
+            "url": link,
+        })
 
-    for block in day_blocks:
-        date_el = block.select_one(".schedule-place-card__date")
-        date_str = " ".join(date_el.get_text(" ", strip=True).split()) if date_el else ""
-
-        for item in block.select(".schedule__item"):
-            link_el = item.select_one("a.schedule__event-link")
-            title_el = item.select_one(".schedule__event-title")
-            place_el = item.select_one("a.schedule__place-link")
-            time_els = item.select(".schedule__seance-time")
-
-            title = title_el.get_text(" ", strip=True) if title_el else ""
-            if not title:
-                continue
-
-            times = ", ".join(t.get_text(" ", strip=True) for t in time_els if t.get_text(strip=True))
-            dt = f"{date_str} {times}".strip()
-            place = place_el.get_text(" ", strip=True) if place_el else ""
-            detail_url = link_el.get("href", "") if link_el else ""
-
-            price_raw, age = parse_detail(detail_url, cache)
-            price = parse_price(price_raw)
-
-            events.append({
-                "title": title,
-                "datetime": dt,
-                "venue": place,
-                "price_raw": price_raw,
-                "price": price,
-                "age": age,
-            })
-
-    return events
+    return books
 
 
-def analyze_events(events):
-    priced = [e for e in events if e["price"] is not None]
-    prices = [e["price"] for e in priced]
-
-    min_price = min(prices) if prices else None
-    max_price = max(prices) if prices else None
-    avg_price = round(sum(prices) / len(prices), 2) if prices else None
+def analyze_books(books):
+    priced = [b for b in books if b["price"] is not None]
+    prices = [b["price"] for b in priced]
 
     cheapest = min(priced, key=lambda x: x["price"]) if priced else None
     most_expensive = max(priced, key=lambda x: x["price"]) if priced else None
 
-    venues = [e["venue"] for e in events if e["venue"]]
-    top_venue = None
-    top_venue_count = 0
-    if venues:
-        top_venue, top_venue_count = Counter(venues).most_common(1)[0]
+    ratings = [b["rating"] for b in books if b["rating"] is not None]
+    top_rating, top_rating_count = (
+        Counter(ratings).most_common(1)[0] if ratings else (None, 0)
+    )
 
     return {
-        "total_events": len(events),
-        "min_price": min_price,
-        "max_price": max_price,
-        "avg_price": avg_price,
-        "busiest_venue": top_venue,
-        "busiest_venue_events": top_venue_count,
-        "cheapest_event": cheapest,
-        "most_expensive_event": most_expensive,
+        "total_books": len(books),
+        "min_price": min(prices) if prices else None,
+        "max_price": max(prices) if prices else None,
+        "avg_price": round(sum(prices) / len(prices), 2) if prices else None,
+        "most_common_rating": top_rating,
+        "most_common_rating_count": top_rating_count,
+        "cheapest_book": cheapest,
+        "most_expensive_book": most_expensive,
     }
 
 
 def main():
     html = fetch_html(URL)
-    events = parse_events(html)
-    stats = analyze_events(events)
+    books = parse_books(html)
+    stats = analyze_books(books)
 
-    result = {
-        "stats": stats,
-        "events": events,
-    }
+    result = {"stats": stats, "books": books}
+    OUT_FILE.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    with open(OUT_FILE, "w", encoding="utf-8") as f:
-        json.dump(result, f, ensure_ascii=False, indent=2)
-
-    print("Всего событий:", stats["total_events"])
+    print("Всего книг:", stats["total_books"])
     print("Мин. цена:", stats["min_price"])
     print("Макс. цена:", stats["max_price"])
     print("Средняя цена:", stats["avg_price"])
-    print("Самая загруженная площадка:", stats["busiest_venue"], stats["busiest_venue_events"])
-    if stats["cheapest_event"]:
-        print("Самый дешевый билет:", stats["cheapest_event"]["title"], stats["cheapest_event"]["price"])
-    if stats["most_expensive_event"]:
-        print("Самый дорогой билет:", stats["most_expensive_event"]["title"], stats["most_expensive_event"]["price"])
+    print("Самый частый рейтинг:", stats["most_common_rating"], f"({stats['most_common_rating_count']} шт.)")
+    if stats["cheapest_book"]:
+        print("Самая дешёвая:", stats["cheapest_book"]["title"], stats["cheapest_book"]["price"])
+    if stats["most_expensive_book"]:
+        print("Самая дорогая:", stats["most_expensive_book"]["title"], stats["most_expensive_book"]["price"])
     print("Сохранено в:", OUT_FILE)
 
 
